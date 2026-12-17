@@ -11,10 +11,10 @@ import org.springframework.data.redis.core.StringRedisTemplate;
  * mock can't verify it. Uses REDIS_HOST/REDIS_PORT (default localhost:6379, which CI provides as a
  * service container) and skips the test when no Redis is reachable.
  */
-final class RedisTestSupport {
+public final class RedisTestSupport {
     private RedisTestSupport() { }
 
-    static LettuceConnectionFactory connect() {
+    public static LettuceConnectionFactory connect() {
         String host = System.getenv().getOrDefault("REDIS_HOST", "localhost");
         int port = Integer.parseInt(System.getenv().getOrDefault("REDIS_PORT", "6379"));
         LettuceConnectionFactory factory = new LettuceConnectionFactory(new RedisStandaloneConfiguration(host, port));
@@ -31,7 +31,7 @@ final class RedisTestSupport {
         return factory;
     }
 
-    static StringRedisTemplate template(LettuceConnectionFactory factory) {
+    public static StringRedisTemplate template(LettuceConnectionFactory factory) {
         StringRedisTemplate template = new StringRedisTemplate(factory);
         template.afterPropertiesSet();
         return template;
