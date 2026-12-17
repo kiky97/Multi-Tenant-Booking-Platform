@@ -9,7 +9,8 @@ export interface HoldRequest {
 }
 
 export interface BookingRequest {
-  customerId: string;
+  /** Required when staff book for a customer; omitted when a customer books for themselves. */
+  customerId?: string;
   staffId: string;
   serviceId: string;
   startTime: string;

@@ -6,9 +6,18 @@ import { z } from 'zod';
 import { selectOrganization, selectedOrganization } from '../../features/organizations/organizationStorage';
 import { useCreateOrganization, useOrganizations } from '../../features/organizations/useOrganizations';
 
+const isValidTimeZone = (timeZone: string): boolean => {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 const schema = z.object({
-  name: z.string().min(1),
-  timezone: z.string().min(1),
+  name: z.string().trim().min(1),
+  timezone: z.string().trim().min(1).refine(isValidTimeZone),
 });
 
 type FormValues = z.infer<typeof schema>;
@@ -30,9 +39,13 @@ export default function OrganizationsPage() {
   };
 
   const onSubmit = async (values: FormValues) => {
-    const organization = await createOrganization.mutateAsync(values);
-    reset({ name: '', timezone: values.timezone });
-    choose(organization.id);
+    try {
+      const organization = await createOrganization.mutateAsync(values);
+      reset({ name: '', timezone: values.timezone });
+      choose(organization.id);
+    } catch {
+      // Shown below from createOrganization.isError.
+    }
   };
 
   return (
@@ -63,7 +76,7 @@ export default function OrganizationsPage() {
           Timezone (IANA)
           <input type="text" placeholder="Europe/Zurich" {...register('timezone')} />
         </label>
-        {Object.keys(errors).length > 0 && <p className="console-error">Name and timezone are required.</p>}
+        {Object.keys(errors).length > 0 && <p className="console-error">Enter a name and a valid IANA time zone such as Europe/Zurich.</p>}
         {createOrganization.isError && <p className="console-error">Could not create the organization. Are you logged in as a provider?</p>}
         <button type="submit" disabled={createOrganization.isPending}>
           {createOrganization.isPending ? 'Creating…' : 'Create organization'}
