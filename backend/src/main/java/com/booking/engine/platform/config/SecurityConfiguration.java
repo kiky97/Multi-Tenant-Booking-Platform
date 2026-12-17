@@ -44,6 +44,8 @@ public class SecurityConfiguration {
                         // Stripe's servers call the webhook directly (no JWT); its own signature is
                         // the auth. checkout-config only exposes the publishable key, which is public.
                         .requestMatchers("/api/v1/stripe/**").permitAll()
+                        // Read-only storefront data (services, staff, free slots) for the public site.
+                        .requestMatchers(HttpMethod.GET, "/api/v1/public/**").permitAll()
                         .requestMatchers("/api/v1/booking-holds/**").hasAnyRole("CUSTOMER", "PROVIDER")
                         // Fine-grained per-organization role checks (OWNER/ADMIN/STAFF) happen in
                         // MembershipGuard, which needs the :organizationId path variable that a

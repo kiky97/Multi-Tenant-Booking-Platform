@@ -17,6 +17,8 @@ public interface BookingRepository extends JpaRepository<Booking, UUID> {
     List<Booking> findAllByOrganizationIdAndStaffIdOrderByStartTime(UUID organizationId, UUID staffId);
     boolean existsByStaffIdAndStatusInAndStartTimeLessThanAndEndTimeGreaterThan(
             UUID staffId, List<BookingStatus> statuses, Instant endTime, Instant startTime);
+    List<Booking> findAllByStaffIdAndStatusInAndStartTimeLessThanAndEndTimeGreaterThan(
+            UUID staffId, List<BookingStatus> statuses, Instant endTime, Instant startTime);
     boolean existsByOrganizationIdAndCustomerIdAndStatusIn(
             UUID organizationId, UUID customerId, List<BookingStatus> statuses);
     Optional<Booking> findByStripePaymentIntentId(String stripePaymentIntentId);
