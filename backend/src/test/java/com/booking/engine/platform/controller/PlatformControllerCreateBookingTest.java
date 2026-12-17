@@ -268,6 +268,24 @@ class PlatformControllerCreateBookingTest {
         verify(reviews, never()).save(any());
     }
 
+    @Test
+    void customerCanReadOnlyTheirOwnBooking() {
+        com.booking.engine.entity.Booking booking = new com.booking.engine.entity.Booking();
+        booking.setId(UUID.randomUUID());
+        Customer owner = customers.findById(customerId).orElseThrow();
+        booking.setCustomer(owner);
+        Staff member = staff.findById(staffId).orElseThrow();
+        booking.setStaff(member);
+        booking.setService(services.findById(serviceId).orElseThrow());
+        when(bookings.findById(booking.getId())).thenReturn(Optional.of(booking));
+
+        actAs(customerUser.getId(), UserRole.CUSTOMER);
+        assertThat(controller.myBooking(booking.getId()).id()).isEqualTo(booking.getId());
+
+        actAs(UUID.randomUUID(), UserRole.CUSTOMER);
+        assertThat(statusOf(() -> controller.myBooking(booking.getId()))).isEqualTo(404);
+    }
+
     private static void actAs(UUID userId, UserRole role) {
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken(new PlatformPrincipal(userId, role), null));

@@ -375,6 +375,16 @@ public class PlatformController {
         return self;
     }
 
+    /** Lets a customer follow their own booking (e.g. waiting for the payment webhook to confirm it). */
+    @GetMapping("/my-bookings/{bookingId}")
+    public BookingView myBooking(@PathVariable UUID bookingId) {
+        UUID callerId = guard.currentUserId();
+        Booking booking = bookings.findById(bookingId)
+                .filter(found -> found.getCustomer().getUser().getId().equals(callerId))
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Booking not found"));
+        return bookingView(booking);
+    }
+
     /** The append-only history behind a booking's current status — every applied Stripe event,
      * not just the latest one (see {@code StripePaymentSyncService}). */
     @GetMapping("/organizations/{organizationId}/bookings/{bookingId}/payments")
