@@ -5,6 +5,8 @@ import com.booking.engine.entity.Staff;
 import com.booking.engine.platform.repository.OrganizationRepository;
 import com.booking.engine.platform.repository.ServiceRepository;
 import com.booking.engine.platform.repository.StaffRepository;
+import com.booking.engine.platform.security.MembershipGuard;
+import com.booking.engine.platform.service.BookingSlotPolicy;
 import com.booking.engine.platform.service.RedisBookingHoldRateLimiter;
 import com.booking.engine.platform.service.RedisBookingHoldService;
 import jakarta.servlet.http.HttpServletRequest;
@@ -29,14 +31,19 @@ public class BookingHoldController {
     private final ServiceRepository services;
     private final RedisBookingHoldService holds;
     private final RedisBookingHoldRateLimiter rateLimiter;
+    private final BookingSlotPolicy slotPolicy;
+    private final MembershipGuard guard;
 
     public BookingHoldController(OrganizationRepository organizations, StaffRepository staff,
-            ServiceRepository services, RedisBookingHoldService holds, RedisBookingHoldRateLimiter rateLimiter) {
+            ServiceRepository services, RedisBookingHoldService holds, RedisBookingHoldRateLimiter rateLimiter,
+            BookingSlotPolicy slotPolicy, MembershipGuard guard) {
         this.organizations = organizations;
         this.staff = staff;
         this.services = services;
         this.holds = holds;
         this.rateLimiter = rateLimiter;
+        this.slotPolicy = slotPolicy;
+        this.guard = guard;
     }
 
     @PostMapping
@@ -50,12 +57,16 @@ public class BookingHoldController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Staff and service must belong to the requested organization");
         }
         Instant endTime = request.startTime().plusSeconds(service.getDurationMinutes() * 60L);
-        RedisBookingHoldService.Hold hold = holds.create(request.organizationId(), request.staffId(), request.startTime(), endTime);
+        // Reject past times, times outside the staff member's availability and slots that already
+        // have a booking before handing out a hold for them.
+        slotPolicy.validate(request.organizationId(), request.staffId(), request.startTime(), endTime);
+        RedisBookingHoldService.Hold hold = holds.create(request.organizationId(), request.staffId(),
+                request.startTime(), endTime, guard.currentUserId());
         return new HoldResponse(hold.holdToken(), request.startTime(), endTime, hold.expiresAt());
     }
 
     @DeleteMapping("/{holdToken}")
-    public void release(@PathVariable String holdToken) { holds.release(holdToken); }
+    public void release(@PathVariable String holdToken) { holds.release(holdToken, guard.currentUserId()); }
 
     private static ResponseStatusException notFound(String name) {
         return new ResponseStatusException(HttpStatus.NOT_FOUND, name + " not found");

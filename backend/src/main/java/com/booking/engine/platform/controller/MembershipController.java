@@ -65,14 +65,11 @@ public class MembershipController {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "This user is already a member of the organization");
         }
 
-        Membership membership = new Membership();
-        membership.setUser(invitee);
-        membership.setOrganization(organization);
-        membership.setRole(request.role());
-        memberships.save(membership);
-
+        // Validate the staff link before writing anything, so a rejected link can't leave a
+        // half-created membership behind.
+        Staff member = null;
         if (request.staffId() != null) {
-            Staff member = staff.findById(request.staffId())
+            member = staff.findById(request.staffId())
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Staff not found"));
             if (!member.getOrganization().getId().equals(organizationId)) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Staff does not belong to this organization");
@@ -80,6 +77,23 @@ public class MembershipController {
             if (member.getUser() != null && !member.getUser().getId().equals(invitee.getId())) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "Staff is already linked to a different account");
             }
+            // staff.user_id is unique: an account can back only one staff profile.
+            Staff finalMember = member;
+            staff.findByUserId(invitee.getId())
+                    .filter(linked -> !linked.getId().equals(finalMember.getId()))
+                    .ifPresent(linked -> {
+                        throw new ResponseStatusException(HttpStatus.CONFLICT,
+                                "This account is already linked to another staff profile");
+                    });
+        }
+
+        Membership membership = new Membership();
+        membership.setUser(invitee);
+        membership.setOrganization(organization);
+        membership.setRole(request.role());
+        memberships.save(membership);
+
+        if (member != null) {
             member.setUser(invitee);
             staff.save(member);
         }
@@ -95,11 +109,18 @@ public class MembershipController {
         Organization organization = guard.require(organizationId, MembershipRole.OWNER);
         Membership membership = memberships.findByIdAndOrganizationId(membershipId, organizationId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Membership not found"));
+        // Lock the owner rows first, so two owners removing each other at the same time are
+        // serialized and can't both pass the "last owner" check.
         if (membership.getRole() == MembershipRole.OWNER
-                && memberships.countByOrganizationIdAndRole(organizationId, MembershipRole.OWNER) <= 1) {
+                && memberships.lockAllByOrganizationIdAndRole(organizationId, MembershipRole.OWNER).size() <= 1) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "An organization must keep at least one owner");
         }
         memberships.delete(membership);
+        // A removed member must no longer be tied to this organization's staff schedule.
+        for (Staff linked : staff.findAllByOrganizationIdAndUserId(organizationId, membership.getUser().getId())) {
+            linked.setUser(null);
+            staff.save(linked);
+        }
         auditLog.record(organization, guard.currentUserId(), AuditAction.MEMBERSHIP_REMOVED, "MEMBERSHIP",
                 membershipId, "removed " + membership.getUser().getEmail() + " (" + membership.getRole() + ")");
     }

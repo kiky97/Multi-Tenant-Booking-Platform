@@ -148,7 +148,7 @@ class MembershipControllerTest {
         targetMembership.setId(membershipId);
         targetMembership.setRole(MembershipRole.OWNER);
         when(memberships.findByIdAndOrganizationId(membershipId, organizationId)).thenReturn(Optional.of(targetMembership));
-        when(memberships.countByOrganizationIdAndRole(organizationId, MembershipRole.OWNER)).thenReturn(1L);
+        when(memberships.lockAllByOrganizationIdAndRole(organizationId, MembershipRole.OWNER)).thenReturn(java.util.List.of(new Membership()));
 
         assertThatThrownBy(() -> controller.remove(organizationId, membershipId))
                 .isInstanceOf(ResponseStatusException.class)
@@ -168,12 +168,56 @@ class MembershipControllerTest {
         targetMembership.setRole(MembershipRole.OWNER);
         targetMembership.setUser(removedUser);
         when(memberships.findByIdAndOrganizationId(membershipId, organizationId)).thenReturn(Optional.of(targetMembership));
-        when(memberships.countByOrganizationIdAndRole(organizationId, MembershipRole.OWNER)).thenReturn(2L);
+        when(memberships.lockAllByOrganizationIdAndRole(organizationId, MembershipRole.OWNER)).thenReturn(java.util.List.of(new Membership(), new Membership()));
 
         controller.remove(organizationId, membershipId);
 
         verify(memberships).delete(targetMembership);
         verify(auditLogService).record(eq(organization), eq(ownerId), eq(AuditAction.MEMBERSHIP_REMOVED),
                 eq("MEMBERSHIP"), eq(membershipId), any());
+    }
+
+    @Test
+    void removingAMemberUnlinksTheirStaffProfile() {
+        UUID membershipId = UUID.randomUUID();
+        User removedUser = new User();
+        removedUser.setId(UUID.randomUUID());
+        removedUser.setEmail("stylist@example.com");
+        Membership targetMembership = new Membership();
+        targetMembership.setId(membershipId);
+        targetMembership.setRole(MembershipRole.STAFF);
+        targetMembership.setUser(removedUser);
+        Staff linked = new Staff();
+        linked.setUser(removedUser);
+        when(memberships.findByIdAndOrganizationId(membershipId, organizationId)).thenReturn(Optional.of(targetMembership));
+        when(staff.findAllByOrganizationIdAndUserId(organizationId, removedUser.getId())).thenReturn(java.util.List.of(linked));
+
+        controller.remove(organizationId, membershipId);
+
+        assertThat(linked.getUser()).isNull();
+        verify(staff).save(linked);
+    }
+
+    @Test
+    void invitingAnAccountAlreadyBackingAnotherStaffProfileIsRejectedBeforeAnythingIsSaved() {
+        User invitee = new User();
+        invitee.setId(UUID.randomUUID());
+        invitee.setEmail("stylist@example.com");
+        when(users.findByEmailIgnoreCase("stylist@example.com")).thenReturn(Optional.of(invitee));
+        UUID staffId = UUID.randomUUID();
+        Staff staffRow = new Staff();
+        staffRow.setId(staffId);
+        staffRow.setOrganization(organization);
+        Staff elsewhere = new Staff();
+        elsewhere.setId(UUID.randomUUID());
+        when(staff.findById(staffId)).thenReturn(Optional.of(staffRow));
+        when(staff.findByUserId(invitee.getId())).thenReturn(Optional.of(elsewhere));
+
+        assertThatThrownBy(() -> controller.invite(organizationId,
+                new MembershipController.InviteRequest("stylist@example.com", MembershipRole.STAFF, staffId)))
+                .isInstanceOf(ResponseStatusException.class)
+                .satisfies(exception -> assertThat(((ResponseStatusException) exception).getStatusCode())
+                        .isEqualTo(HttpStatus.CONFLICT));
+        verify(memberships, never()).save(any());
     }
 }

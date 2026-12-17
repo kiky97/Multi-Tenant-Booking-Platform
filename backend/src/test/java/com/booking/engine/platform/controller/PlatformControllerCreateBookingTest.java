@@ -33,6 +33,7 @@ import com.booking.engine.platform.security.MembershipGuard;
 import com.booking.engine.platform.security.PlatformPrincipal;
 import com.booking.engine.platform.service.AuditLogService;
 import com.booking.engine.platform.service.AvailabilityCatalog;
+import com.booking.engine.platform.service.BookingSlotPolicy;
 import com.booking.engine.platform.service.BookingAnalyticsService;
 import com.booking.engine.platform.service.OrganizationCatalog;
 import com.booking.engine.platform.service.OrganizationServiceCatalog;
@@ -64,7 +65,11 @@ class PlatformControllerCreateBookingTest {
     private BookingRepository bookings;
     private RedisBookingHoldService holds;
     private StripePaymentService stripePayments;
+    private BookingSlotPolicy slotPolicy;
+    private ReviewRepository reviews;
     private PlatformController controller;
+    private UUID ownerId;
+    private User customerUser;
 
     private final UUID organizationId = UUID.randomUUID();
     private final UUID customerId = UUID.randomUUID();
@@ -83,7 +88,7 @@ class PlatformControllerCreateBookingTest {
         staff = mock(StaffRepository.class);
         AvailabilityRepository availability = mock(AvailabilityRepository.class);
         bookings = mock(BookingRepository.class);
-        ReviewRepository reviews = mock(ReviewRepository.class);
+        reviews = mock(ReviewRepository.class);
         OrganizationServiceCatalog serviceCatalog = mock(OrganizationServiceCatalog.class);
         AvailabilityCatalog availabilityCatalog = mock(AvailabilityCatalog.class);
         holds = mock(RedisBookingHoldService.class);
@@ -94,13 +99,15 @@ class PlatformControllerCreateBookingTest {
         PaymentRepository paymentRepository = mock(PaymentRepository.class);
         AuditLogRepository auditLogRepository = mock(AuditLogRepository.class);
         AuditLogService auditLogService = mock(AuditLogService.class);
+        slotPolicy = mock(BookingSlotPolicy.class);
 
         controller = new PlatformController(users, customers, organizations, services, staff,
                 availability, bookings, reviews, memberships, serviceCatalog, availabilityCatalog, holds, guard,
-                stripePayments, analyticsService, paymentRepository, auditLogRepository, auditLogService);
+                stripePayments, analyticsService, paymentRepository, auditLogRepository, auditLogService, slotPolicy);
 
         User owner = new User();
         owner.setId(UUID.randomUUID());
+        ownerId = owner.getId();
 
         Organization organization = new Organization();
         organization.setId(organizationId);
@@ -110,7 +117,7 @@ class PlatformControllerCreateBookingTest {
         membership.setOrganization(organization);
         membership.setRole(MembershipRole.OWNER);
 
-        User customerUser = new User();
+        customerUser = new User();
         customerUser.setId(UUID.randomUUID());
         customerUser.setEmail("customer@example.com");
 
@@ -138,6 +145,12 @@ class PlatformControllerCreateBookingTest {
         when(bookings.existsByStaffIdAndStatusInAndStartTimeLessThanAndEndTimeGreaterThan(
                 eq(staffId), any(), eq(endTime), eq(startTime))).thenReturn(false);
         when(bookings.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+        when(bookings.saveAndFlush(any())).thenAnswer(invocation -> {
+            com.booking.engine.entity.Booking saved = invocation.getArgument(0);
+            saved.setId(UUID.randomUUID());
+            return saved;
+        });
+        when(customers.findByUserId(customerUser.getId())).thenReturn(Optional.of(customer));
         when(stripePayments.createPaymentIntentForBooking(any(BigDecimal.class), any(), any()))
                 .thenReturn(new StripePaymentService.PaymentIntentSnapshot("pi_test", "pi_test_secret", "requires_payment_method"));
 
@@ -153,7 +166,7 @@ class PlatformControllerCreateBookingTest {
 
     @Test
     void bookingIsRejectedWhenTheHoldIsMissingOrExpired() {
-        when(holds.consume("expired-token", organizationId, staffId, startTime, endTime)).thenReturn(false);
+        when(holds.consume("expired-token", organizationId, staffId, startTime, endTime, ownerId)).thenReturn(false);
         PlatformController.BookingRequest request =
                 new PlatformController.BookingRequest(customerId, staffId, serviceId, startTime, "expired-token");
 
@@ -162,12 +175,12 @@ class PlatformControllerCreateBookingTest {
                 .satisfies(exception -> assertThat(((ResponseStatusException) exception).getStatusCode().value())
                         .isEqualTo(409));
 
-        verify(bookings, never()).save(any());
+        verify(bookings, never()).saveAndFlush(any());
     }
 
     @Test
     void bookingSucceedsAndConsumesTheHoldWhenItIsValid() {
-        when(holds.consume("valid-token", organizationId, staffId, startTime, endTime)).thenReturn(true);
+        when(holds.consume("valid-token", organizationId, staffId, startTime, endTime, ownerId)).thenReturn(true);
         PlatformController.BookingRequest request =
                 new PlatformController.BookingRequest(customerId, staffId, serviceId, startTime, "valid-token");
 
@@ -176,8 +189,97 @@ class PlatformControllerCreateBookingTest {
         assertThat(view.status()).isEqualTo(BookingStatus.HELD);
         assertThat(view.staffId()).isEqualTo(staffId);
         assertThat(view.clientSecret()).isEqualTo("pi_test_secret");
-        verify(holds).consume("valid-token", organizationId, staffId, startTime, endTime);
+        verify(holds).consume("valid-token", organizationId, staffId, startTime, endTime, ownerId);
         verify(stripePayments).createPaymentIntentForBooking(eq(BigDecimal.TEN), eq("customer@example.com"), any());
+    }
+
+    @Test
+    void overlappingBookingRejectedByTheDatabaseBecomesAConflictWithoutAPaymentIntent() throws Exception {
+        when(holds.consume("valid-token", organizationId, staffId, startTime, endTime, ownerId)).thenReturn(true);
+        org.mockito.Mockito.doThrow(new org.springframework.dao.DataIntegrityViolationException("overlap"))
+                .when(bookings).saveAndFlush(any());
+        PlatformController.BookingRequest request =
+                new PlatformController.BookingRequest(customerId, staffId, serviceId, startTime, "valid-token");
+
+        assertThat(statusOf(() -> controller.createBooking(organizationId, request))).isEqualTo(409);
+        verify(stripePayments, never()).createPaymentIntentForBooking(any(), any(), any());
+    }
+
+    @Test
+    void slotPolicyViolationStopsTheBookingBeforeTheHoldIsBurned() {
+        org.mockito.Mockito.doThrow(new ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "past"))
+                .when(slotPolicy).validate(organizationId, staffId, startTime, endTime);
+        PlatformController.BookingRequest request =
+                new PlatformController.BookingRequest(customerId, staffId, serviceId, startTime, "valid-token");
+
+        assertThat(statusOf(() -> controller.createBooking(organizationId, request))).isEqualTo(400);
+        verify(holds, never()).consume(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void staffBookingWithoutACustomerIdIsRejected() {
+        PlatformController.BookingRequest request =
+                new PlatformController.BookingRequest(null, staffId, serviceId, startTime, "valid-token");
+
+        assertThat(statusOf(() -> controller.createBooking(organizationId, request))).isEqualTo(400);
+    }
+
+    @Test
+    void customerCanBookForThemselves() {
+        actAs(customerUser.getId(), UserRole.CUSTOMER);
+        when(holds.consume("valid-token", organizationId, staffId, startTime, endTime, customerUser.getId())).thenReturn(true);
+        PlatformController.BookingRequest request =
+                new PlatformController.BookingRequest(null, staffId, serviceId, startTime, "valid-token");
+
+        PlatformController.BookingView view = controller.createBooking(organizationId, request);
+
+        assertThat(view.customerId()).isEqualTo(customerId);
+    }
+
+    @Test
+    void customerCannotBookInSomeoneElsesName() {
+        actAs(customerUser.getId(), UserRole.CUSTOMER);
+        PlatformController.BookingRequest request =
+                new PlatformController.BookingRequest(UUID.randomUUID(), staffId, serviceId, startTime, "valid-token");
+
+        assertThat(statusOf(() -> controller.createBooking(organizationId, request))).isEqualTo(403);
+        verify(bookings, never()).saveAndFlush(any());
+    }
+
+    @Test
+    void customerWithAConfirmedBookingCanReviewTheOrganization() {
+        actAs(customerUser.getId(), UserRole.CUSTOMER);
+        when(bookings.existsByOrganizationIdAndCustomerIdAndStatusIn(eq(organizationId), eq(customerId), any())).thenReturn(true);
+        when(reviews.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        PlatformController.ReviewView view = controller.createReview(organizationId, new PlatformController.ReviewRequest(5, "great"));
+
+        assertThat(view.customerId()).isEqualTo(customerId);
+    }
+
+    @Test
+    void reviewWithoutABookingOrByStaffIsRejected() {
+        assertThat(statusOf(() -> controller.createReview(organizationId, new PlatformController.ReviewRequest(5, "x"))))
+                .isEqualTo(403);
+
+        actAs(customerUser.getId(), UserRole.CUSTOMER);
+        assertThat(statusOf(() -> controller.createReview(organizationId, new PlatformController.ReviewRequest(5, "x"))))
+                .isEqualTo(403);
+        verify(reviews, never()).save(any());
+    }
+
+    private static void actAs(UUID userId, UserRole role) {
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(new PlatformPrincipal(userId, role), null));
+    }
+
+    private static int statusOf(Runnable action) {
+        try {
+            action.run();
+        } catch (ResponseStatusException exception) {
+            return exception.getStatusCode().value();
+        }
+        throw new AssertionError("Expected ResponseStatusException");
     }
 
     @Test

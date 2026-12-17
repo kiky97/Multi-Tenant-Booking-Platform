@@ -18,6 +18,17 @@ jobs:
     defaults:
       run:
         working-directory: backend
+    # The slot-hold and rate-limit tests run their Lua scripts against a real Redis.
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
 
     steps:
       - name: Check out repository

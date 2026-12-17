@@ -6,7 +6,12 @@ import com.booking.engine.platform.service.StripeWebhookRateLimiter;
 import com.booking.engine.platform.stripe.StripePaymentIntentEventTypes;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.model.Event;
+import com.stripe.exception.EventDataObjectDeserializationException;
+import com.stripe.model.EventDataObjectDeserializer;
 import com.stripe.model.PaymentIntent;
+import com.stripe.model.StripeObject;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import com.stripe.net.Webhook;
 import jakarta.servlet.http.HttpServletRequest;
 import java.nio.charset.StandardCharsets;
@@ -26,6 +31,8 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @RequestMapping("/api/v1/stripe")
 public class StripeController {
+    private static final Logger log = LoggerFactory.getLogger(StripeController.class);
+
     private final StripeProperties stripeProperties;
     private final StripePaymentSyncService paymentSync;
     private final StripeWebhookRateLimiter rateLimiter;
@@ -67,17 +74,38 @@ public class StripeController {
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("invalid signature");
         }
 
-        processEvent(event);
+        if (!processEvent(event)) {
+            // Answering 2xx would make Stripe drop the event for good; a 5xx makes it retry.
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("could not read event payload");
+        }
         return ResponseEntity.ok("ok");
     }
 
-    private void processEvent(Event event) {
+    /** Applies a payment-intent event. Returns {@code false} when a relevant event's payload
+     * couldn't be read, so the caller can ask Stripe to redeliver it. */
+    private boolean processEvent(Event event) {
         String type = event.getType();
-        if (!isPaymentIntentEvent(type) || event.getDataObjectDeserializer().getObject().isEmpty()) {
-            return;
+        if (!isPaymentIntentEvent(type)) {
+            return true;
         }
-        PaymentIntent intent = (PaymentIntent) event.getDataObjectDeserializer().getObject().get();
+        EventDataObjectDeserializer deserializer = event.getDataObjectDeserializer();
+        StripeObject object = deserializer.getObject().orElse(null);
+        if (object == null) {
+            // getObject() is empty when the event's API version differs from the SDK's; the
+            // payment-intent fields used here are stable, so fall back to unsafe deserialization.
+            try {
+                object = deserializer.deserializeUnsafe();
+            } catch (EventDataObjectDeserializationException exception) {
+                log.error("event=stripe_webhook_undeserializable eventType={} apiVersion={}", type, event.getApiVersion());
+                return false;
+            }
+        }
+        if (!(object instanceof PaymentIntent intent)) {
+            log.error("event=stripe_webhook_unexpected_object eventType={}", type);
+            return false;
+        }
         paymentSync.handlePaymentIntentEvent(intent.getId(), type, intent.getAmount(), intent.getCurrency());
+        return true;
     }
 
     private boolean isPaymentIntentEvent(String type) {

@@ -32,10 +32,7 @@ public class MembershipGuard {
     }
 
     public Organization require(UUID organizationId, MembershipRole minimumRole) {
-        // Existence check reads through the cache (this runs on every organization-scoped
-        // request); the entity reference below is a zero-query JPA proxy, not a second lookup.
-        organizationCatalog.summaryOf(organizationId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Organization not found"));
+        requireExisting(organizationId);
         Membership membership = memberships.findByUserIdAndOrganizationId(currentUserId(), organizationId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.FORBIDDEN, "Not a member of this organization"));
         if (!membership.getRole().satisfies(minimumRole)) {
@@ -44,8 +41,25 @@ public class MembershipGuard {
         return organizations.getReferenceById(organizationId);
     }
 
+    /** Checks that the organization exists without requiring the caller to be a member of it (for
+     * customer-facing actions). Reads through the cache; the returned entity is a zero-query JPA
+     * proxy, not a second lookup. */
+    public Organization requireExisting(UUID organizationId) {
+        organizationCatalog.summaryOf(organizationId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Organization not found"));
+        return organizations.getReferenceById(organizationId);
+    }
+
+    /** True when the caller is a member of the organization with at least {@code minimumRole}. */
+    public boolean hasRole(UUID organizationId, MembershipRole minimumRole) {
+        return memberships.findByUserIdAndOrganizationId(currentUserId(), organizationId)
+                .map(membership -> membership.getRole().satisfies(minimumRole))
+                .orElse(false);
+    }
+
     public UUID currentUserId() {
-        Object principal = SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+        var authentication = SecurityContextHolder.getContext().getAuthentication();
+        Object principal = authentication == null ? null : authentication.getPrincipal();
         if (!(principal instanceof PlatformPrincipal platformPrincipal)) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication is required");
         }
