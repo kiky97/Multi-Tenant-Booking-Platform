@@ -11,3 +11,16 @@ api.interceptors.request.use((config) => {
 });
 
 export default api;
+
+// An expired or revoked console token: drop the session and go back to the login page,
+// instead of leaving every console page failing with errors.
+api.interceptors.response.use(undefined, (error) => {
+  const sentToken = Boolean(error?.config?.headers?.Authorization);
+  if (error?.response?.status === 401 && sentToken && window.location.pathname.startsWith('/console')) {
+    localStorage.removeItem('accessToken');
+    localStorage.removeItem('role');
+    localStorage.removeItem('organizationId');
+    window.location.assign('/console/login');
+  }
+  return Promise.reject(error);
+});

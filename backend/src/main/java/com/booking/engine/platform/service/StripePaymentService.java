@@ -56,6 +56,38 @@ public class StripePaymentService {
         }
     }
 
+    /**
+     * Cancels an unpaid PaymentIntent so it can no longer be paid. Returns {@code true} when the
+     * intent is (now) canceled; {@code false} when it has already succeeded or is still
+     * processing, or when Stripe could not be reached — the caller must then leave the booking
+     * alone and let the webhook (or a later retry) settle it.
+     */
+    public boolean cancelUnpaidPaymentIntent(String paymentIntentId) {
+        try {
+            PaymentIntent intent = stripeClient.retrievePaymentIntent(paymentIntentId);
+            String status = intent.getStatus();
+            if ("canceled".equals(status)) return true;
+            if ("succeeded".equals(status) || "processing".equals(status)) return false;
+            stripeClient.cancelPaymentIntent(paymentIntentId);
+            return true;
+        } catch (StripeException exception) {
+            log.warn("event=payment_intent_cancel_failed paymentIntentHash={} reason={}",
+                    hash(paymentIntentId), exception.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    /** Refunds a PaymentIntent that was paid but can't be honoured (best effort, logged on failure). */
+    public void refund(String paymentIntentId) {
+        try {
+            stripeClient.refundPaymentIntent(paymentIntentId);
+            log.info("event=payment_intent_refunded paymentIntentHash={}", hash(paymentIntentId));
+        } catch (StripeException exception) {
+            log.error("event=payment_intent_refund_failed paymentIntentHash={} reason={}",
+                    hash(paymentIntentId), exception.getClass().getSimpleName());
+        }
+    }
+
     static long toMinorCurrencyUnits(BigDecimal amount) {
         return amount.movePointRight(2).longValueExact();
     }

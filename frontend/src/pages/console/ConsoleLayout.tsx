@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { clearSession, getSession } from '../../features/auth/session';
 import { selectedOrganization } from '../../features/organizations/organizationStorage';
@@ -13,6 +14,7 @@ const navItems = [
 
 export default function ConsoleLayout() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const session = getSession();
   const organizationId = selectedOrganization();
   const { data: organizations = [] } = useOrganizations();
@@ -20,6 +22,8 @@ export default function ConsoleLayout() {
 
   const logout = () => {
     clearSession();
+    // Cached organizations and bookings belong to the user who just logged out.
+    queryClient.clear();
     navigate('/console/login');
   };
 

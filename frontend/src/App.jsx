@@ -1,5 +1,5 @@
 import { Suspense, lazy, useEffect, useLayoutEffect } from 'react';
-import { Routes, Route, useLocation } from 'react-router-dom';
+import { Navigate, Routes, Route, useLocation } from 'react-router-dom';
 import { HelmetProvider } from 'react-helmet-async';
 import Navbar from './components/Navbar';
 import Footer from './components/Footer';
@@ -344,18 +344,9 @@ export default function App() {
     const location = useLocation();
     const seoConfig = getSeoConfig(location.pathname);
 
-    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')) {
-        const adminSubpath =
-            window.location.pathname === '/admin'
-                ? '/bookings'
-                : window.location.pathname.replace(/^\/admin/, '') || '/bookings';
-        const normalizedAdminSubpath = adminSubpath.startsWith('/')
-            ? adminSubpath
-            : `/${adminSubpath}`;
-        const queryString = window.location.search || '';
-
-        window.location.replace(`/admin.html${queryString}#${normalizedAdminSubpath}`);
-        return null;
+    // The old admin panel was replaced by the multi-tenant console.
+    if (location.pathname.startsWith('/admin')) {
+        return <Navigate to="/console" replace />;
     }
 
     if (location.pathname.startsWith('/console')) {

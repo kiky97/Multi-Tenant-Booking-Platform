@@ -155,6 +155,42 @@ async function finalizePaymentIntent({
     let paymentIntentId = checkoutSession.paymentIntentId;
     let paymentStatus = checkoutSession.paymentStatus;
 
+    // The server creates the PaymentIntent; it is confirmed here with the customer's
+    // confirmation token. Stripe.js runs any 3D Secure step itself (redirect only if required).
+    if (paymentStatus === 'requires_confirmation') {
+        if (!stripe || !checkoutSession.clientSecret || !checkoutSession.confirmationTokenId) {
+            const message = `${paymentLabel} could not be started. Please try again.`;
+            onErrorChange(message);
+            walletEvent?.paymentFailed?.({
+                reason: 'fail',
+                message
+            });
+            return;
+        }
+
+        const { error, paymentIntent } = await stripe.confirmPayment({
+            clientSecret: checkoutSession.clientSecret,
+            confirmParams: {
+                confirmation_token: checkoutSession.confirmationTokenId,
+                return_url: window.location.href
+            },
+            redirect: 'if_required'
+        });
+
+        if (error) {
+            const message = error.message || `${paymentLabel} failed. Please try again.`;
+            onErrorChange(message);
+            walletEvent?.paymentFailed?.({
+                reason: 'fail',
+                message
+            });
+            return;
+        }
+
+        paymentIntentId = paymentIntent?.id || paymentIntentId;
+        paymentStatus = paymentIntent?.status || paymentStatus;
+    }
+
     if (paymentStatus === 'requires_action') {
         if (!stripe || !checkoutSession.clientSecret) {
             const message = `${paymentLabel} requires additional authentication, but Stripe could not continue.`;

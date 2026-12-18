@@ -31,8 +31,16 @@ vi.mock('framer-motion', () => {
 
     return {
         useReducedMotion: () => false,
+        // Return the same component for a tag every time. A new component type per access
+        // made React remount every motion element on each render, so clicks in tests could
+        // land on a button that had just been replaced.
         motion: new Proxy({}, {
-            get: (_, tag) => createMotionComponent(tag)
+            get: (cache, tag) => {
+                if (!cache[tag]) {
+                    cache[tag] = createMotionComponent(tag);
+                }
+                return cache[tag];
+            }
         })
     };
 });

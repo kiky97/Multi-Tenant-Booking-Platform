@@ -20,11 +20,17 @@ import StepNavigation from '../components/booking/StepNavigation';
 import BookingCalendar from '../components/booking/BookingCalendar';
 import TimeSlotList from '../components/booking/TimeSlotList';
 import StripeHoldModal from '../components/booking/StripeHoldModal';
+import CustomerAuthPanel from '../components/booking/CustomerAuthPanel';
 import LuxuryCard from '../components/ui/LuxuryCard';
 import GoldButton from '../components/ui/GoldButton';
 import SectionTitle from '../components/ui/SectionTitle';
 import useBodyScrollLock from '../hooks/useBodyScrollLock';
-import { publicApi, PublicApiError } from '../api/publicApi';
+import {
+    clearCustomerSession,
+    getCustomerToken,
+    publicApi,
+    PublicApiError
+} from '../api/publicApi';
 import { primeStripeOrigin } from '../utils/stripeHints';
 import { scrollWindowToElement } from '../utils/scroll';
 import { reportAppError } from '../utils/appErrorBus';
@@ -47,8 +53,6 @@ const HOLD_DURATION_SECONDS = 10 * 60;
 const SLOT_AVAILABILITY_REFRESH_INTERVAL_MS = 5_000;
 const BOOKING_CONFIRMATION_POLL_ATTEMPTS = 12;
 const BOOKING_CONFIRMATION_POLL_DELAY_MS = 800;
-const BOOKING_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
-const HOLD_ACCESS_TOKEN_HEADER = 'X-Booking-Hold-Access-Token';
 
 function toIsoDate(date) {
     const year = date.getFullYear();
@@ -133,6 +137,7 @@ export default function Booking() {
     const confirmationFlashTimeoutRef = useRef(null);
 
     const [step, setStep] = useState(1);
+    const [customerSignedIn, setCustomerSignedIn] = useState(() => Boolean(getCustomerToken()));
 
     const [catalogLoading, setCatalogLoading] = useState(true);
     const [catalogError, setCatalogError] = useState('');
@@ -230,13 +235,6 @@ export default function Booking() {
 
     const maxReachedStep = activeHold ? 4 : selectedEmployeeId ? 3 : selectedTreatmentId ? 2 : 1;
     const inlineSubmitError = stripeModalOpen ? '' : submitError;
-
-    function buildHeldBookingUrl(bookingId) {
-        return new URL(
-            `${BOOKING_API_BASE_URL}/api/v1/public/bookings/${bookingId}`,
-            window.location.origin
-        ).toString();
-    }
 
     function focusBookingSectionOnNextRender() {
         pendingSectionFocusRef.current = true;
@@ -606,22 +604,7 @@ export default function Booking() {
             }
 
             backgroundReleaseSentRef.current = true;
-
-            fetch(buildHeldBookingUrl(holdId), {
-                method: 'DELETE',
-                headers: {
-                    Accept: 'application/json',
-                    [HOLD_ACCESS_TOKEN_HEADER]: holdAccessToken
-                },
-                keepalive: true
-            }).catch((error) => {
-                reportAppError(error, {
-                    source: 'booking-release-page-leave',
-                    level: 'warn',
-                    message: 'The held booking slot could not be released while leaving the page.',
-                    notify: false
-                });
-            });
+            publicApi.releaseHoldOnPageLeave(holdId);
         }
 
         window.addEventListener('pagehide', releaseHeldSlotOnPageLeave);
@@ -729,6 +712,37 @@ export default function Booking() {
                 return;
             }
 
+            // A customer account is needed to hold the slot: sign in first on the details step.
+            if (!customerSignedIn) {
+                setStep(4);
+                focusBookingSectionOnNextRender();
+                return;
+            }
+
+            await holdSelectedSlot();
+            return;
+        }
+
+        setStep((prev) => Math.min(prev + 1, 4));
+        focusBookingSectionOnNextRender();
+    }
+
+    async function handleCustomerSignedIn(profile) {
+        setCustomerSignedIn(true);
+        setCustomerForm((prev) => ({
+            customerName: prev.customerName || profile.name || '',
+            customerEmail: prev.customerEmail || profile.email || '',
+            customerPhone: prev.customerPhone || profile.phone || ''
+        }));
+        await holdSelectedSlot();
+    }
+
+    async function holdSelectedSlot() {
+        {
+            if (!selectedTreatment || !selectedEmployee || !selectedSlot || holdingSlot) {
+                return;
+            }
+
             setHoldingSlot(true);
             setSlotsError('');
             setTimeSelectionError('');
@@ -770,11 +784,21 @@ export default function Booking() {
                         ? error.message
                         : error.message || 'Failed to hold the selected time slot.';
                 const isSlotConflict =
+                    error?.status === 409 ||
                     message.includes('already been booked') ||
                     message.includes('held by another guest');
 
+                if (error?.status === 401) {
+                    // The sign-in has expired: ask the customer to sign in again.
+                    clearCustomerSession();
+                    setCustomerSignedIn(false);
+                    setStep(4);
+                    return;
+                }
+
                 setTimeSelectionError(message);
                 setSubmitError('');
+                setStep(3);
 
                 if (isSlotConflict) {
                     setSelectedSlot(null);
@@ -791,12 +815,7 @@ export default function Booking() {
             } finally {
                 setHoldingSlot(false);
             }
-
-            return;
         }
-
-        setStep((prev) => Math.min(prev + 1, 4));
-        focusBookingSectionOnNextRender();
     }
 
     async function prevStep() {
@@ -1566,7 +1585,16 @@ export default function Booking() {
                                     </span>
                                 </div>
                             ) : null}
-                            <div className="booking-details-grid">
+                            {!activeHold ? (
+                                <CustomerAuthPanel
+                                    onSignedIn={handleCustomerSignedIn}
+                                    busy={holdingSlot}
+                                />
+                            ) : null}
+                            <div
+                                className="booking-details-grid"
+                                style={activeHold ? undefined : { display: 'none' }}
+                            >
                                 <form className="booking-details-main" onSubmit={handleSubmit}>
                                     <div className="booking-form-panel">
                                         <div className="booking-form-grid">

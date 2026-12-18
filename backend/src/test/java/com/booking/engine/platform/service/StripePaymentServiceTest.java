@@ -63,4 +63,41 @@ class StripePaymentServiceTest {
                 .satisfies(exception -> assertThat(((ResponseStatusException) exception).getStatusCode())
                         .isEqualTo(HttpStatus.BAD_GATEWAY));
     }
+
+    @Test
+    void cancelUnpaidPaymentIntentCancelsOnlyWhilePaymentIsStillOpen() throws Exception {
+        when(stripeClient.retrievePaymentIntent("pi_open")).thenReturn(intentWithStatus("requires_payment_method"));
+        when(stripeClient.retrievePaymentIntent("pi_paid")).thenReturn(intentWithStatus("succeeded"));
+        when(stripeClient.retrievePaymentIntent("pi_processing")).thenReturn(intentWithStatus("processing"));
+        when(stripeClient.retrievePaymentIntent("pi_canceled")).thenReturn(intentWithStatus("canceled"));
+
+        assertThat(paymentService.cancelUnpaidPaymentIntent("pi_open")).isTrue();
+        org.mockito.Mockito.verify(stripeClient).cancelPaymentIntent("pi_open");
+        assertThat(paymentService.cancelUnpaidPaymentIntent("pi_paid")).isFalse();
+        assertThat(paymentService.cancelUnpaidPaymentIntent("pi_processing")).isFalse();
+        assertThat(paymentService.cancelUnpaidPaymentIntent("pi_canceled")).isTrue();
+        org.mockito.Mockito.verify(stripeClient, org.mockito.Mockito.times(1)).cancelPaymentIntent(any());
+    }
+
+    @Test
+    void cancelUnpaidPaymentIntentReportsFailureWhenStripeIsUnreachable() throws Exception {
+        when(stripeClient.retrievePaymentIntent("pi_x")).thenThrow(new ApiConnectionException("down"));
+
+        assertThat(paymentService.cancelUnpaidPaymentIntent("pi_x")).isFalse();
+    }
+
+    @Test
+    void refundIsBestEffort() throws Exception {
+        paymentService.refund("pi_ok");
+        org.mockito.Mockito.verify(stripeClient).refundPaymentIntent("pi_ok");
+
+        when(stripeClient.refundPaymentIntent("pi_fail")).thenThrow(new ApiConnectionException("down"));
+        paymentService.refund("pi_fail"); // logged, not thrown
+    }
+
+    private static PaymentIntent intentWithStatus(String status) {
+        PaymentIntent intent = new PaymentIntent();
+        intent.setStatus(status);
+        return intent;
+    }
 }

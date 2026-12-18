@@ -1,12 +1,10 @@
 import { MemoryRouter, useLocation } from 'react-router-dom';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
-import AdminApp from '../admin/App';
 import { ColorSchemeProvider } from '../context/ColorSchemeContext';
 import { publicApi } from '../api/publicApi';
-import { authApi } from '../admin/api';
 import {
     FORCE_HOME_TOP_STORAGE_KEY,
     markHomeTopScrollPending
@@ -61,7 +59,12 @@ vi.mock('../api/publicApi', () => {
 
     return {
         PublicApiError,
+        getCustomerToken: vi.fn(() => null),
+        clearCustomerSession: vi.fn(),
         publicApi: {
+            registerCustomer: vi.fn(),
+            loginCustomer: vi.fn(),
+            releaseHoldOnPageLeave: vi.fn(),
             getHairSalon: vi.fn(),
             getEmployees: vi.fn(),
             getTreatments: vi.fn(),
@@ -76,18 +79,6 @@ vi.mock('../api/publicApi', () => {
         }
     };
 });
-
-vi.mock('../admin/api', () => ({
-    authApi: {
-        getSession: vi.fn(),
-        login: vi.fn(),
-        logout: vi.fn()
-    },
-    adminApi: {},
-    publicApi: {},
-    getApiErrorMessage: vi.fn(() => 'Request failed'),
-    setUnauthorizedHandler: vi.fn(() => vi.fn())
-}));
 
 vi.mock('../components/booking/StripeHoldModal', () => ({
     default: ({ open, onAuthorize, onConfirm, onClose }) => (
@@ -119,16 +110,6 @@ function renderPublicApp(initialPath = '/') {
             <ColorSchemeProvider>
                 <App />
                 <LocationProbe />
-            </ColorSchemeProvider>
-        </MemoryRouter>
-    );
-}
-
-function renderAdminApp(initialPath = '/bookings') {
-    return render(
-        <MemoryRouter initialEntries={[initialPath]}>
-            <ColorSchemeProvider>
-                <AdminApp />
             </ColorSchemeProvider>
         </MemoryRouter>
     );
@@ -175,7 +156,6 @@ function mockPublicApiDefaults() {
 describe('production smoke coverage', () => {
     beforeEach(() => {
         mockPublicApiDefaults();
-        authApi.getSession.mockRejectedValue({ response: { status: 401 } });
     });
 
     it('renders the public home page and expected navbar links', async () => {
@@ -231,10 +211,45 @@ describe('production smoke coverage', () => {
         expect(window.sessionStorage.getItem(FORCE_HOME_TOP_STORAGE_KEY)).toBeNull();
     });
 
-    it('renders the admin auth guard login screen when no session is present', async () => {
-        renderAdminApp('/bookings');
+    it('asks a signed-out customer to create an account before holding the slot', { timeout: 20000 }, async () => {
+        const user = userEvent.setup();
+        publicApi.registerCustomer.mockResolvedValue({ accessToken: 'jwt', role: 'CUSTOMER' });
+        renderPublicApp('/booking');
 
-        expect(await screen.findByRole('heading', { name: /admin access/i })).toBeInTheDocument();
-        expect(screen.getByRole('button', { name: /login/i })).toBeInTheDocument();
+        const clickNextWhenEnabled = async () => {
+            await waitFor(() => expect(screen.getByRole('button', { name: /^next$/i })).toBeEnabled(), { timeout: 5000 });
+            await user.click(screen.getByRole('button', { name: /^next$/i }));
+        };
+
+        await screen.findByText('Royal Cut', {}, { timeout: 5000 });
+        await clickNextWhenEnabled();
+        await screen.findByRole('heading', { name: /pick your barber/i }, { timeout: 5000 });
+        await clickNextWhenEnabled();
+        await user.click((await screen.findByText('10:00 - 10:30', {}, { timeout: 5000 })).closest('button'));
+        await clickNextWhenEnabled();
+
+        // No hold yet: the slot is only held once the customer is signed in.
+        expect(await screen.findByRole('button', { name: /create account and hold time/i }, { timeout: 5000 })).toBeInTheDocument();
+        expect(publicApi.holdBookingSlot).not.toHaveBeenCalled();
+
+        const signIn = within(screen.getByRole('form', { name: /customer sign in/i }));
+        await user.type(signIn.getByLabelText(/full name/i), 'Alice Client');
+        await user.type(signIn.getByLabelText(/email/i), 'alice@example.com');
+        await user.type(signIn.getByLabelText(/password/i), 'Secret-pass1');
+        await user.click(signIn.getByRole('button', { name: /create account and hold time/i }));
+
+        await waitFor(() => expect(publicApi.holdBookingSlot).toHaveBeenCalled());
+        expect(publicApi.registerCustomer).toHaveBeenCalledWith(
+            expect.objectContaining({ email: 'alice@example.com', name: 'Alice Client' })
+        );
+        expect(await screen.findByText(/appointment held for/i)).toBeInTheDocument();
+    });
+
+    it('sends the retired /admin panel to the console', async () => {
+        renderPublicApp('/admin/bookings');
+
+        await waitFor(() => {
+            expect(screen.getByTestId('current-path')).toHaveTextContent(/^\/console/);
+        });
     });
 });

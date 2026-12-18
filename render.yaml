@@ -71,6 +71,11 @@ services:
     envVars:
       - key: VITE_API_URL
         sync: false
+      # Used by the public salon site (pages outside /console).
+      - key: VITE_API_BASE_URL
+        sync: false
+      - key: VITE_PUBLIC_ORGANIZATION_ID
+        sync: false
     # The frontend is served by Render Static Site, so browser-facing security
     # headers must be enforced here at the CDN edge rather than in Spring Boot.
     # The CSP below assumes the API is same-origin or hosted on Render

@@ -31,6 +31,7 @@ import com.booking.engine.platform.security.MembershipGuard;
 import com.booking.engine.platform.security.PlatformPrincipal;
 import com.booking.engine.platform.service.AuditLogService;
 import com.booking.engine.platform.service.AvailabilityCatalog;
+import com.booking.engine.platform.service.BookingSlotPolicy;
 import com.booking.engine.platform.service.BookingAnalyticsService;
 import com.booking.engine.platform.service.OrganizationServiceCatalog;
 import com.booking.engine.platform.service.RedisBookingHoldService;
@@ -52,6 +53,7 @@ import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -70,8 +72,9 @@ import org.springframework.web.server.ResponseStatusException;
 @RequestMapping("/api/v1")
 public class PlatformController {
 
-    private static final List<BookingStatus> BLOCKING_STATUSES = List.of(
-            BookingStatus.HELD, BookingStatus.CONFIRMED);
+    /** A customer may only review an organization they have actually been served by. */
+    private static final List<BookingStatus> REVIEWABLE_STATUSES = List.of(
+            BookingStatus.CONFIRMED, BookingStatus.COMPLETED);
 
     private final UserRepository users;
     private final CustomerRepository customers;
@@ -91,6 +94,7 @@ public class PlatformController {
     private final PaymentRepository payments;
     private final AuditLogRepository auditLogs;
     private final AuditLogService auditLog;
+    private final BookingSlotPolicy slotPolicy;
     private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
 
     public PlatformController(
@@ -111,7 +115,8 @@ public class PlatformController {
             BookingAnalyticsService analytics,
             PaymentRepository payments,
             AuditLogRepository auditLogs,
-            AuditLogService auditLog) {
+            AuditLogService auditLog,
+            BookingSlotPolicy slotPolicy) {
         this.users = users;
         this.customers = customers;
         this.organizations = organizations;
@@ -130,6 +135,7 @@ public class PlatformController {
         this.payments = payments;
         this.auditLogs = auditLogs;
         this.auditLog = auditLog;
+        this.slotPolicy = slotPolicy;
     }
 
     /** Registers an account able to own organizations. Organization access itself is granted
@@ -137,28 +143,42 @@ public class PlatformController {
     @PostMapping("/providers")
     @Transactional
     public BusinessAccountView createProvider(@Valid @RequestBody AccountRequest request) {
-        User user = new User();
-        user.setEmail(request.email().trim().toLowerCase());
-        user.setPasswordHash(passwordEncoder.encode(request.password()));
-        user.setRole(UserRole.PROVIDER);
-        users.save(user);
+        User user = registerUser(request, UserRole.PROVIDER);
         return new BusinessAccountView(user.getId(), user.getEmail());
     }
 
     @PostMapping("/customers")
     @Transactional
     public CustomerView createCustomer(@Valid @RequestBody AccountRequest request) {
-        User user = new User();
-        user.setEmail(request.email().trim().toLowerCase());
-        user.setPasswordHash(passwordEncoder.encode(request.password()));
-        user.setRole(UserRole.CUSTOMER);
-        users.save(user);
+        User user = registerUser(request, UserRole.CUSTOMER);
 
         Customer customer = new Customer();
         customer.setUser(user);
         customer.setDisplayName(request.displayName().trim());
         customer.setPhoneNumber(request.phoneNumber());
         return customerView(customers.save(customer));
+    }
+
+    /** Creates the login account, turning a duplicate email into 409 instead of a 500 from the
+     * unique constraint. */
+    private User registerUser(AccountRequest request, UserRole role) {
+        String email = request.email().trim().toLowerCase();
+        if (users.existsByEmailIgnoreCase(email)) {
+            throw emailTaken();
+        }
+        User user = new User();
+        user.setEmail(email);
+        user.setPasswordHash(passwordEncoder.encode(request.password()));
+        user.setRole(role);
+        try {
+            return users.saveAndFlush(user);
+        } catch (DataIntegrityViolationException exception) {
+            throw emailTaken(); // lost a race with a concurrent registration for the same email
+        }
+    }
+
+    private static ResponseStatusException emailTaken() {
+        return new ResponseStatusException(HttpStatus.CONFLICT, "An account with this email already exists");
     }
 
     /** Organizations the current user is a member of, regardless of role. */
@@ -247,8 +267,7 @@ public class PlatformController {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
                         "No staff schedule is linked to this account"));
         ensureSameOrganization(organizationId, member.getOrganization().getId(), "Staff");
-        return bookings.findAllByOrganizationIdOrderByStartTime(organizationId).stream()
-                .filter(booking -> booking.getStaff().getId().equals(member.getId()))
+        return bookings.findAllByOrganizationIdAndStaffIdOrderByStartTime(organizationId, member.getId()).stream()
                 .map(this::bookingView)
                 .toList();
     }
@@ -286,38 +305,32 @@ public class PlatformController {
         return bookings.findAllByOrganizationIdOrderByStartTime(organizationId).stream().map(this::bookingView).toList();
     }
 
+    /**
+     * Books a held slot. Two kinds of caller are allowed: a member of the organization (STAFF or
+     * higher) booking on behalf of a customer, or a customer booking for themselves — a customer
+     * can never book in someone else's name.
+     */
     @PostMapping("/organizations/{organizationId}/bookings")
     @Transactional
     public BookingView createBooking(
             @PathVariable UUID organizationId, @Valid @RequestBody BookingRequest request) {
-        Organization organization = guard.require(organizationId, MembershipRole.STAFF);
-        Customer customer = required(customers.findById(request.customerId()), "Customer");
+        UUID callerId = guard.currentUserId();
+        Organization organization = guard.requireExisting(organizationId);
+        Customer customer = bookingCustomer(organizationId, callerId, request.customerId());
         Staff member = required(staff.findById(request.staffId()), "Staff");
         Service service = required(services.findById(request.serviceId()), "Service");
         ensureSameOrganization(organizationId, member.getOrganization().getId(), "Staff");
         ensureSameOrganization(organizationId, service.getOrganization().getId(), "Service");
 
         Instant endTime = request.startTime().plusSeconds(service.getDurationMinutes() * 60L);
+        slotPolicy.validate(organizationId, member.getId(), request.startTime(), endTime);
 
-        // The Redis hold is the primary defense against double-booking: it was acquired atomically
-        // when the customer selected this slot, so a second concurrent request for the same
-        // organization/staff/time window fails here with 409 before either reaches the database.
-        if (!holds.consume(request.holdToken(), organizationId, member.getId(), request.startTime(), endTime)) {
+        // The Redis hold stops two customers from picking overlapping slots at the same time; it is
+        // bound to the user who created it, so a leaked token can't be used by anyone else.
+        if (!holds.consume(request.holdToken(), organizationId, member.getId(), request.startTime(), endTime, callerId)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "This time slot hold is invalid or has expired; please select the slot again");
         }
-
-        // Defense in depth: catches bookings created without going through the hold flow (e.g. an
-        // earlier confirmed booking) or a hold that briefly outlived its own TTL.
-        if (bookings.existsByStaffIdAndStatusInAndStartTimeLessThanAndEndTimeGreaterThan(
-                member.getId(), BLOCKING_STATUSES, endTime, request.startTime())) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Staff member is already booked for this time");
-        }
-        // A Stripe PaymentIntent is created now, but nothing here ever trusts it as "paid" — only
-        // the webhook (StripePaymentSyncService) is allowed to move the booking to CONFIRMED.
-        StripePaymentService.PaymentIntentSnapshot payment = stripePayments.createPaymentIntentForBooking(
-                service.getPrice(), customer.getUser().getEmail(),
-                Map.of("organizationId", organizationId.toString(), "staffId", member.getId().toString()));
 
         Booking booking = new Booking();
         booking.setOrganization(organization);
@@ -328,8 +341,48 @@ public class PlatformController {
         booking.setEndTime(endTime);
         booking.setStatus(BookingStatus.HELD);
         booking.setAmount(service.getPrice());
+        try {
+            // The database exclusion constraint (V7) is the final word on overlaps: it catches any
+            // race the hold and the check above can't, so two overlapping bookings can never commit.
+            booking = bookings.saveAndFlush(booking);
+        } catch (DataIntegrityViolationException exception) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Staff member is already booked for this time");
+        }
+
+        // Created only once the slot is secured, so a rejected booking leaves no PaymentIntent
+        // behind. If Stripe fails, the exception rolls the booking back. Nothing here ever trusts
+        // the PaymentIntent as "paid" — only the webhook can move the booking to CONFIRMED.
+        StripePaymentService.PaymentIntentSnapshot payment = stripePayments.createPaymentIntentForBooking(
+                service.getPrice(), customer.getUser().getEmail(),
+                Map.of("organizationId", organizationId.toString(), "staffId", member.getId().toString(),
+                        "bookingId", booking.getId().toString()));
         booking.setStripePaymentIntentId(payment.paymentIntentId());
         return bookingView(bookings.save(booking), payment.clientSecret());
+    }
+
+    private Customer bookingCustomer(UUID organizationId, UUID callerId, UUID requestedCustomerId) {
+        if (guard.hasRole(organizationId, MembershipRole.STAFF)) {
+            if (requestedCustomerId == null) {
+                throw badRequest("customerId is required when booking on behalf of a customer");
+            }
+            return required(customers.findById(requestedCustomerId), "Customer");
+        }
+        Customer self = customers.findByUserId(callerId).orElseThrow(() -> new ResponseStatusException(
+                HttpStatus.FORBIDDEN, "Only organization members or customers can create bookings"));
+        if (requestedCustomerId != null && !requestedCustomerId.equals(self.getId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Customers can only book for themselves");
+        }
+        return self;
+    }
+
+    /** Lets a customer follow their own booking (e.g. waiting for the payment webhook to confirm it). */
+    @GetMapping("/my-bookings/{bookingId}")
+    public BookingView myBooking(@PathVariable UUID bookingId) {
+        UUID callerId = guard.currentUserId();
+        Booking booking = bookings.findById(bookingId)
+                .filter(found -> found.getCustomer().getUser().getId().equals(callerId))
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Booking not found"));
+        return bookingView(booking);
     }
 
     /** The append-only history behind a booking's current status — every applied Stripe event,
@@ -365,10 +418,18 @@ public class PlatformController {
 
     @PostMapping("/organizations/{organizationId}/reviews")
     public ReviewView createReview(@PathVariable UUID organizationId, @Valid @RequestBody ReviewRequest request) {
-        Organization organization = guard.require(organizationId, MembershipRole.STAFF);
+        // Reviews are written by the customer themselves, and only for an organization that
+        // actually served them — staff can no longer post reviews in any customer's name.
+        Organization organization = guard.requireExisting(organizationId);
+        Customer customer = customers.findByUserId(guard.currentUserId()).orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.FORBIDDEN, "Only customers can write reviews"));
+        if (!bookings.existsByOrganizationIdAndCustomerIdAndStatusIn(organizationId, customer.getId(), REVIEWABLE_STATUSES)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "You can only review an organization you have a confirmed booking with");
+        }
         Review review = new Review();
         review.setOrganization(organization);
-        review.setCustomer(required(customers.findById(request.customerId()), "Customer"));
+        review.setCustomer(customer);
         review.setRating(request.rating());
         review.setComment(request.comment());
         return reviewView(reviews.save(review));
@@ -406,9 +467,9 @@ public class PlatformController {
     public record ServiceRequest(@NotBlank String name, @NotNull @Positive Integer durationMinutes, @NotNull @DecimalMin("0.00") BigDecimal price) {}
     public record StaffRequest(@NotBlank String name, @Email String email) {}
     public record AvailabilityRequest(@NotNull UUID staffId, @NotNull DayOfWeek dayOfWeek, @NotNull LocalTime startTime, @NotNull LocalTime endTime) {}
-    public record BookingRequest(@NotNull UUID customerId, @NotNull UUID staffId, @NotNull UUID serviceId,
+    public record BookingRequest(UUID customerId, @NotNull UUID staffId, @NotNull UUID serviceId,
                                  @NotNull Instant startTime, @NotBlank String holdToken) {}
-    public record ReviewRequest(@NotNull UUID customerId, @NotNull @Min(1) @Max(5) Integer rating, String comment) {}
+    public record ReviewRequest(@NotNull @Min(1) @Max(5) Integer rating, String comment) {}
     public record BusinessAccountView(UUID userId, String email) {}
     public record CustomerView(UUID id, String displayName, String phoneNumber) {}
     public record OrganizationView(UUID id, String name, String timezone) {}

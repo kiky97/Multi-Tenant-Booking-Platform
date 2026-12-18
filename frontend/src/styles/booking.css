@@ -1987,3 +1987,20 @@ html[data-theme='light'] .booking-page-shell .time-slot:active:not(:disabled),
 html[data-theme='light'] .booking-page-shell .calendar-day:active:not(.muted) {
     border-color: rgba(149, 95, 35, 0.24);
 }
+
+.booking-link-button {
+    margin-top: 0.75rem;
+    background: none;
+    border: none;
+    padding: 0;
+    color: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+    font: inherit;
+    opacity: 0.85;
+}
+
+.booking-link-button:disabled {
+    cursor: default;
+    opacity: 0.5;
+}

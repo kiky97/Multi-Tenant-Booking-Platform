@@ -34,6 +34,7 @@ class StripePaymentSyncServiceTest {
     private BookingRepository bookings;
     private PaymentRepository payments;
     private BookingEventPublisher events;
+    private StripePaymentService stripePayments;
     private StripePaymentSyncService syncService;
     private Booking booking;
 
@@ -43,7 +44,8 @@ class StripePaymentSyncServiceTest {
         payments = mock(PaymentRepository.class);
         events = mock(BookingEventPublisher.class);
         StripeProperties properties = new StripeProperties("sk_test", "whsec_test", "eur", "pk_test", 1_048_576);
-        syncService = new StripePaymentSyncService(bookings, payments, properties, events);
+        stripePayments = mock(StripePaymentService.class);
+        syncService = new StripePaymentSyncService(bookings, payments, properties, events, stripePayments);
 
         booking = new Booking();
         booking.setId(UUID.randomUUID());
@@ -51,7 +53,7 @@ class StripePaymentSyncServiceTest {
         booking.setAmount(new BigDecimal("45.50"));
         booking.setStripePaymentIntentId("pi_123");
 
-        when(bookings.findByStripePaymentIntentId("pi_123")).thenReturn(Optional.of(booking));
+        when(bookings.findByStripePaymentIntentIdForUpdate("pi_123")).thenReturn(Optional.of(booking));
         when(bookings.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
         when(payments.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
     }
@@ -76,8 +78,10 @@ class StripePaymentSyncServiceTest {
     void succeededEventIsRejectedWhenAmountDoesNotMatch() {
         syncService.handlePaymentIntentEvent("pi_123", StripePaymentIntentEventTypes.SUCCEEDED, 100L, "eur");
 
-        assertThat(booking.getStatus()).isEqualTo(BookingStatus.HELD);
-        verify(bookings, never()).save(any());
+        // Never confirmed, but not left HELD forever either: the slot is released and the money
+        // that was taken goes back to the customer.
+        assertThat(booking.getStatus()).isEqualTo(BookingStatus.CANCELLED);
+        verify(stripePayments).refund("pi_123");
         verify(events, never()).publishConfirmed(any(), any());
         verify(payments, never()).save(any());
     }
@@ -86,8 +90,10 @@ class StripePaymentSyncServiceTest {
     void succeededEventIsRejectedWhenCurrencyDoesNotMatch() {
         syncService.handlePaymentIntentEvent("pi_123", StripePaymentIntentEventTypes.SUCCEEDED, 4550L, "usd");
 
-        assertThat(booking.getStatus()).isEqualTo(BookingStatus.HELD);
-        verify(bookings, never()).save(any());
+        // Never confirmed, but not left HELD forever either: the slot is released and the money
+        // that was taken goes back to the customer.
+        assertThat(booking.getStatus()).isEqualTo(BookingStatus.CANCELLED);
+        verify(stripePayments).refund("pi_123");
         verify(events, never()).publishConfirmed(any(), any());
         verify(payments, never()).save(any());
     }
@@ -124,8 +130,30 @@ class StripePaymentSyncServiceTest {
     }
 
     @Test
+    void paymentSucceedingForAnAlreadyCancelledBookingIsRefunded() {
+        booking.setStatus(BookingStatus.CANCELLED);
+
+        syncService.handlePaymentIntentEvent("pi_123", StripePaymentIntentEventTypes.SUCCEEDED, 4550L, "eur");
+
+        assertThat(booking.getStatus()).isEqualTo(BookingStatus.CANCELLED);
+        verify(stripePayments).refund("pi_123");
+        verify(events, never()).publishConfirmed(any(), any());
+        verify(payments, never()).save(any());
+    }
+
+    @Test
+    void duplicateFailureEventOnACancelledBookingIsIgnored() {
+        booking.setStatus(BookingStatus.CANCELLED);
+
+        syncService.handlePaymentIntentEvent("pi_123", StripePaymentIntentEventTypes.PAYMENT_FAILED, null, null);
+
+        verify(stripePayments, never()).refund(any());
+        verify(payments, never()).save(any());
+    }
+
+    @Test
     void unknownPaymentIntentIsIgnoredWithoutError() {
-        when(bookings.findByStripePaymentIntentId("pi_unknown")).thenReturn(Optional.empty());
+        when(bookings.findByStripePaymentIntentIdForUpdate("pi_unknown")).thenReturn(Optional.empty());
 
         syncService.handlePaymentIntentEvent("pi_unknown", StripePaymentIntentEventTypes.SUCCEEDED, 4550L, "eur");
 

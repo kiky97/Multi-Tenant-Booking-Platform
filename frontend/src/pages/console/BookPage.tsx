@@ -1,11 +1,15 @@
 import axios from 'axios';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { createBooking, createHold } from '../../features/booking/api';
+import { getSession } from '../../features/auth/session';
+import { createBooking, createHold, releaseHold } from '../../features/booking/api';
+import { useInvalidateBookings } from '../../features/booking/useBookings';
 import { selectedOrganization } from '../../features/organizations/organizationStorage';
+import { useOrganizations } from '../../features/organizations/useOrganizations';
 import { useServices } from '../../features/services/useServices';
 import { useStaff } from '../../features/staff/useStaff';
 import type { Booking, Hold } from '../../types/booking';
+import { browserTimeZone, formatTimeInZone, zonedLocalToIso } from '../../utils/zonedTime';
 import StripePaymentSection from './StripePaymentSection';
 
 const describeError = (err: unknown, fallback: string): string => {
@@ -16,12 +20,16 @@ const describeError = (err: unknown, fallback: string): string => {
   return fallback;
 };
 
-const toIso = (localDateTime: string): string => (localDateTime ? new Date(localDateTime).toISOString() : '');
-
 export default function BookPage() {
   const organizationId = selectedOrganization();
   const { data: services = [] } = useServices(organizationId);
   const { data: staff = [] } = useStaff(organizationId);
+  const { data: organizations = [] } = useOrganizations();
+  const invalidateBookings = useInvalidateBookings(organizationId);
+  const isCustomer = getSession()?.role === 'CUSTOMER';
+  // The backend checks the slot against the organization's opening hours in its own time zone,
+  // so the entered wall-clock time must be read in that zone, not the browser's.
+  const timeZone = organizations.find((organization) => organization.id === organizationId)?.timezone ?? browserTimeZone();
 
   const [serviceId, setServiceId] = useState('');
   const [staffId, setStaffId] = useState('');
@@ -41,12 +49,13 @@ export default function BookPage() {
   }
 
   const canHold = Boolean(serviceId && staffId && startLocal);
+  const startTime = zonedLocalToIso(startLocal, timeZone);
 
   const requestHold = async () => {
     setHoldError(null);
     setHolding(true);
     try {
-      const result = await createHold({ organizationId, staffId, serviceId, startTime: toIso(startLocal) });
+      const result = await createHold({ organizationId, staffId, serviceId, startTime });
       setHold(result);
     } catch (err) {
       setHoldError(describeError(err, 'Could not hold this slot — it may already be taken.'));
@@ -61,19 +70,35 @@ export default function BookPage() {
     setConfirming(true);
     try {
       const result = await createBooking(organizationId, {
-        customerId,
+        // Customers book for themselves; staff must say which customer the booking is for.
+        customerId: customerId.trim() || undefined,
         staffId,
         serviceId,
-        startTime: toIso(startLocal),
+        startTime,
         holdToken: hold.holdToken,
       });
       setBooking(result);
+      void invalidateBookings();
     } catch (err) {
       setBookingError(describeError(err, 'Could not confirm the booking.'));
     } finally {
       setConfirming(false);
     }
   };
+
+  const chooseAnotherTime = async () => {
+    if (!hold) return;
+    const token = hold.holdToken;
+    setHold(null);
+    setBookingError(null);
+    try {
+      await releaseHold(token);
+    } catch {
+      // The hold expires on its own; nothing else to do.
+    }
+  };
+
+  const canConfirm = isCustomer || Boolean(customerId.trim());
 
   return (
     <div>
@@ -99,12 +124,12 @@ export default function BookPage() {
             </select>
           </label>
           <label>
-            Start time
+            Start time ({timeZone})
             <input type="datetime-local" value={startLocal} onChange={(event) => setStartLocal(event.target.value)} disabled={Boolean(hold)} />
           </label>
           {!hold && (
             <button type="button" onClick={requestHold} disabled={!canHold || holding}>
-              {holding ? 'Holding…' : 'Hold this slot (5 min)'}
+              {holding ? 'Holding…' : 'Hold this slot'}
             </button>
           )}
           {holdError && <p className="console-error">{holdError}</p>}
@@ -115,23 +140,28 @@ export default function BookPage() {
         <section className="console-step">
           <h3>2. Confirm the booking</h3>
           <p className="console-muted">
-            Slot held until {new Date(hold.expiresAt).toLocaleTimeString()}. This lock is what stops another
+            Slot held until {formatTimeInZone(hold.expiresAt, timeZone)} ({timeZone}). This lock is what stops another
             customer from double-booking the same time — see the hold token below.
           </p>
           <p className="console-muted">Hold token: {hold.holdToken}</p>
           {!booking && (
             <div className="console-form">
-              <label>
-                Customer ID
-                <input
-                  type="text"
-                  placeholder="Paste the Customer ID from registration"
-                  value={customerId}
-                  onChange={(event) => setCustomerId(event.target.value)}
-                />
-              </label>
-              <button type="button" onClick={confirmBooking} disabled={!customerId || confirming}>
+              {!isCustomer && (
+                <label>
+                  Customer ID
+                  <input
+                    type="text"
+                    placeholder="Paste the Customer ID from registration"
+                    value={customerId}
+                    onChange={(event) => setCustomerId(event.target.value)}
+                  />
+                </label>
+              )}
+              <button type="button" onClick={confirmBooking} disabled={!canConfirm || confirming}>
                 {confirming ? 'Confirming…' : 'Confirm booking'}
+              </button>
+              <button type="button" onClick={chooseAnotherTime} disabled={confirming}>
+                Choose another time
               </button>
               {bookingError && <p className="console-error">{bookingError}</p>}
             </div>

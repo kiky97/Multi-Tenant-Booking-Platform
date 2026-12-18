@@ -37,8 +37,12 @@ function ServiceSection({ organizationId }: { organizationId: string }) {
   const { register, handleSubmit, reset, formState: { errors } } = useForm<ServiceFormValues>({ resolver: zodResolver(serviceSchema) });
 
   const onSubmit = async (values: ServiceFormValues) => {
-    await createService.mutateAsync(values);
-    reset();
+    try {
+      await createService.mutateAsync(values);
+      reset();
+    } catch {
+      // Shown below from createService.isError; keep the entered values so they can be fixed.
+    }
   };
 
   return (
@@ -57,6 +61,7 @@ function ServiceSection({ organizationId }: { organizationId: string }) {
         <label>Duration (minutes)<input type="number" {...register('durationMinutes', { valueAsNumber: true })} /></label>
         <label>Price<input type="number" step="0.01" {...register('price', { valueAsNumber: true })} /></label>
         {Object.keys(errors).length > 0 && <p className="console-error">Fill in name, duration, and price.</p>}
+        {createService.isError && <p className="console-error">Could not add the service. Only owners and admins can change services.</p>}
         <button type="submit" disabled={createService.isPending}>Add service</button>
       </form>
     </section>
@@ -69,8 +74,12 @@ function StaffSection({ organizationId }: { organizationId: string }) {
   const { register, handleSubmit, reset, formState: { errors } } = useForm<StaffFormValues>({ resolver: zodResolver(staffSchema) });
 
   const onSubmit = async (values: StaffFormValues) => {
-    await createStaff.mutateAsync({ name: values.name, email: values.email || undefined });
-    reset();
+    try {
+      await createStaff.mutateAsync({ name: values.name, email: values.email || undefined });
+      reset();
+    } catch {
+      // Shown below from createStaff.isError.
+    }
   };
 
   return (
@@ -86,6 +95,7 @@ function StaffSection({ organizationId }: { organizationId: string }) {
         <label>Name<input type="text" {...register('name')} /></label>
         <label>Email (optional)<input type="email" {...register('email')} /></label>
         {Object.keys(errors).length > 0 && <p className="console-error">Enter a name and, if provided, a valid email.</p>}
+        {createStaff.isError && <p className="console-error">Could not add the staff member. Only owners and admins can add staff.</p>}
         <button type="submit" disabled={createStaff.isPending}>Add staff</button>
       </form>
     </section>
@@ -99,8 +109,13 @@ function AvailabilitySection({ organizationId }: { organizationId: string }) {
   const { register, handleSubmit, reset, formState: { errors } } = useForm<AvailabilityFormValues>({ resolver: zodResolver(availabilitySchema) });
 
   const onSubmit = async (values: AvailabilityFormValues) => {
-    await createAvailability.mutateAsync(values as AvailabilityFormValues & { dayOfWeek: DayOfWeek });
-    reset();
+    try {
+      await createAvailability.mutateAsync(values as AvailabilityFormValues & { dayOfWeek: DayOfWeek });
+      // Keep staff and day so several ranges can be added in a row; clear only the times.
+      reset({ staffId: values.staffId, dayOfWeek: values.dayOfWeek, startTime: '', endTime: '' });
+    } catch {
+      // Shown below from createAvailability.isError.
+    }
   };
 
   const staffName = (staffId: string) => staff.find((member) => member.id === staffId)?.name ?? staffId;
@@ -135,6 +150,7 @@ function AvailabilitySection({ organizationId }: { organizationId: string }) {
           <label>Start time<input type="time" {...register('startTime')} /></label>
           <label>End time<input type="time" {...register('endTime')} /></label>
           {Object.keys(errors).length > 0 && <p className="console-error">Choose a staff member, day, and time range.</p>}
+          {createAvailability.isError && <p className="console-error">Could not add availability. Check that the end time is after the start time.</p>}
           <button type="submit" disabled={createAvailability.isPending}>Add availability</button>
         </form>
       )}

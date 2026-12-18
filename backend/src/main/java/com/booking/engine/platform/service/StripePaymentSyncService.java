@@ -9,16 +9,22 @@ import com.booking.engine.platform.kafka.BookingEventPublisher;
 import com.booking.engine.platform.repository.BookingRepository;
 import com.booking.engine.platform.repository.PaymentRepository;
 import com.booking.engine.platform.stripe.StripePaymentIntentEventTypes;
-import jakarta.transaction.Transactional;
 import java.util.Locale;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Applies Stripe webhook events to bookings. This is the only place a booking is allowed to move
  * from HELD to CONFIRMED — never the booking-creation request itself — so a client can never
  * talk its way into a "paid" booking without Stripe actually saying so.
+ *
+ * <p>The booking row is locked for the duration of the transaction, so concurrent (duplicate)
+ * deliveries of the same event, or the HELD-expiry job, are applied one at a time. Side effects
+ * that leave the database (Kafka) are only sent once the transaction has committed.
  */
 @Service
 public class StripePaymentSyncService {
@@ -28,41 +34,55 @@ public class StripePaymentSyncService {
     private final PaymentRepository payments;
     private final StripeProperties stripeProperties;
     private final BookingEventPublisher events;
+    private final StripePaymentService stripePayments;
 
     public StripePaymentSyncService(BookingRepository bookings, PaymentRepository payments,
-            StripeProperties stripeProperties, BookingEventPublisher events) {
+            StripeProperties stripeProperties, BookingEventPublisher events, StripePaymentService stripePayments) {
         this.bookings = bookings;
         this.payments = payments;
         this.stripeProperties = stripeProperties;
         this.events = events;
+        this.stripePayments = stripePayments;
     }
 
     @Transactional
     public void handlePaymentIntentEvent(String paymentIntentId, String eventType, Long amountMinor, String currency) {
-        Booking booking = bookings.findByStripePaymentIntentId(paymentIntentId).orElse(null);
+        Booking booking = bookings.findByStripePaymentIntentIdForUpdate(paymentIntentId).orElse(null);
         if (booking == null) {
             log.warn("event=stripe_webhook_unmatched paymentIntentHash={} eventType={}", hash(paymentIntentId), eventType);
             return;
         }
+        boolean succeeded = StripePaymentIntentEventTypes.SUCCEEDED.equals(eventType);
 
-        // Stripe retries webhook delivery, so a booking already resolved (paid or cancelled) must
-        // not be re-processed by a duplicate event.
+        // Stripe retries webhook delivery, so a booking already resolved must not be re-processed
+        // by a duplicate event. The one exception: money arriving for a booking that was already
+        // cancelled (e.g. a failed attempt followed by a successful retry) must go back to the customer.
         if (booking.getStatus() != BookingStatus.HELD) {
+            if (succeeded && booking.getStatus() == BookingStatus.CANCELLED) {
+                log.warn("event=stripe_webhook_paid_after_cancel bookingId={} paymentIntentHash={}",
+                        booking.getId(), hash(paymentIntentId));
+                stripePayments.refund(paymentIntentId);
+            }
             return;
         }
 
-        if (StripePaymentIntentEventTypes.SUCCEEDED.equals(eventType)) {
+        if (succeeded) {
             if (!amountAndCurrencyMatch(booking, amountMinor, currency)) {
-                log.warn("event=stripe_webhook_amount_mismatch bookingId={} paymentIntentHash={} expectedAmount={} actualAmount={} expectedCurrency={} actualCurrency={}",
+                // The customer has been charged, but not what this booking costs: don't confirm it,
+                // release the slot and give the money back instead of leaving it HELD forever.
+                log.error("event=stripe_webhook_amount_mismatch bookingId={} paymentIntentHash={} expectedAmount={} actualAmount={} expectedCurrency={} actualCurrency={}",
                         booking.getId(), hash(paymentIntentId), toMinorCurrencyUnits(booking.getAmount()), amountMinor,
                         normalize(stripeProperties.getCurrency()), normalize(currency));
+                booking.setStatus(BookingStatus.CANCELLED);
+                bookings.save(booking);
+                stripePayments.refund(paymentIntentId);
                 return;
             }
             booking.setStatus(BookingStatus.CONFIRMED);
             bookings.save(booking);
             log.info("event=stripe_webhook_applied bookingId={} eventType={} status=CONFIRMED", booking.getId(), eventType);
             recordPayment(booking, paymentIntentId, currency, PaymentStatus.SUCCEEDED);
-            events.publishConfirmed(booking, stripeProperties.getCurrency());
+            afterCommit(() -> events.publishConfirmed(booking, stripeProperties.getCurrency()));
         } else if (StripePaymentIntentEventTypes.CANCELED.equals(eventType)
                 || StripePaymentIntentEventTypes.PAYMENT_FAILED.equals(eventType)) {
             booking.setStatus(BookingStatus.CANCELLED);
@@ -72,6 +92,21 @@ public class StripePaymentSyncService {
                     ? PaymentStatus.CANCELED
                     : PaymentStatus.FAILED;
             recordPayment(booking, paymentIntentId, currency, paymentStatus);
+        }
+    }
+
+    /** Runs {@code action} once the current transaction commits (immediately if there is none),
+     * so a rolled-back confirmation never reaches Kafka consumers. */
+    private static void afterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
         }
     }
 
